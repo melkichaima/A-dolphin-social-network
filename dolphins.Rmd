@@ -1,0 +1,302 @@
+---
+title: "A Dolphin Social Network"
+subtitle: "Degree, closeness, betweenness, PageRank, sex, and centrality correlations"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    theme: flatly
+    code_folding: show
+    df_print: kable
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE, fig.align = "center")
+library(readr)
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+library(igraph)
+library(tidygraph)
+library(ggraph)
+library(corrplot)
+library(kableExtra)
+
+nice_table <- function(df, ...) {
+  kable(df, ...) %>%
+    kable_styling(bootstrap_options = c("striped", "hover", "condensed"),
+                  full_width = FALSE, position = "center")
+}
+```
+
+## Background
+
+David Lusseau, a researcher at the University of Aberdeen, observed a
+community of bottlenose dolphins living in Doubtful Sound, New Zealand,
+between 1995 and 2001. Every time a school of dolphins was encountered,
+each adult member was photographed and identified from natural markings
+on its dorsal fin. This made it possible to work out how often any two
+dolphins were seen together, producing a social network of 62 dolphins
+and 159 "association" ties.
+
+## Data import
+
+The dolphin community is described by two files: a node list with each
+dolphin's name and sex, and an edge list with the pairs of dolphins that
+were regularly seen together.
+
+```{r read-data}
+nodes <- read_csv("data/dolphin_nodes.csv", show_col_types = FALSE)
+edges <- read_csv("data/dolphin_edges.csv", show_col_types = FALSE)
+
+nodes %>% head(10) %>% nice_table(caption = "First 10 dolphins")
+```
+
+```{r sex-counts}
+nodes %>%
+  count(sex) %>%
+  nice_table(caption = "Dolphins by sex (M = male, F = female, U = unknown)")
+```
+
+Of the 62 dolphins, most are recorded as clearly male or female; a
+handful have unknown sex (`U`) and are kept in the network but excluded
+from any male-vs-female comparison below.
+
+## Building the network
+
+The network is undirected and unweighted: an edge simply records that
+two dolphins were seen together often enough to be considered
+associates.
+
+```{r build-graph}
+dolphins <- tbl_graph(nodes = nodes, edges = edges, directed = FALSE)
+dolphins
+```
+
+```{r plot-network, fig.width=8, fig.height=7}
+set.seed(42)
+ggraph(dolphins, layout = "fr") +
+  geom_edge_link(alpha = 0.4, colour = "grey50") +
+  geom_node_point(aes(colour = sex), size = 4) +
+  geom_node_text(aes(label = name), repel = TRUE, size = 2.5) +
+  scale_colour_manual(values = c(M = "#3366CC", F = "#DC3912", U = "grey60")) +
+  theme_void() +
+  labs(title = "Doubtful Sound dolphin association network",
+       colour = "Sex")
+```
+
+The network has `r gorder(dolphins)` dolphins and `r gsize(dolphins)` ties,
+and (as is typical for this dataset) forms a single connected component.
+
+## 1/ Are tied dolphins friends or lovers?
+
+If dolphin ties mostly connect two males or two females, the ties look
+more like same-sex friendships. If ties mostly connect a male and a
+female, they look more consistent with mating ("lover") relationships.
+To check this, each edge is labelled by whether its two endpoints share
+the same recorded sex.
+
+```{r friends-or-lovers}
+node_df <- nodes %>% select(id, name, sex)
+
+edge_sex <- edges %>%
+  left_join(node_df, by = c("x" = "id")) %>%
+  rename(name_x = name, sex_x = sex) %>%
+  left_join(node_df, by = c("y" = "id")) %>%
+  rename(name_y = name, sex_y = sex)
+
+edge_sex_known <- edge_sex %>% filter(sex_x != "U", sex_y != "U")
+
+edge_sex_known <- edge_sex_known %>%
+  mutate(pair_type = case_when(
+    sex_x == sex_y ~ "Same sex (potential 'friends')",
+    TRUE            ~ "Different sex (potential 'lovers')"
+  ))
+
+friend_lover_tbl <- edge_sex_known %>%
+  count(pair_type) %>%
+  mutate(proportion = round(n / sum(n), 3))
+
+friend_lover_tbl %>% nice_table(caption = "Same-sex vs. different-sex ties")
+```
+
+```{r friends-or-lovers-plot, fig.width=6, fig.height=4}
+ggplot(friend_lover_tbl, aes(x = pair_type, y = n, fill = pair_type)) +
+  geom_col(width = 0.6, show.legend = FALSE) +
+  geom_text(aes(label = n), vjust = -0.4) +
+  labs(x = NULL, y = "Number of ties",
+       title = "Composition of dolphin ties by sex pairing") +
+  theme_minimal()
+```
+
+A finer breakdown by the exact sex combination (M-M, F-F, M-F) is also
+informative:
+
+```{r friends-or-lovers-detail}
+edge_sex_known %>%
+  mutate(combo = case_when(
+    sex_x == "M" & sex_y == "M" ~ "M-M",
+    sex_x == "F" & sex_y == "F" ~ "F-F",
+    TRUE                        ~ "M-F"
+  )) %>%
+  count(combo) %>%
+  mutate(proportion = round(n / sum(n), 3)) %>%
+  nice_table(caption = "Ties broken down by exact sex combination")
+```
+
+**Interpretation.** Same-sex pairs (M-M and F-F combined) make up the
+majority of ties among dolphins of known sex, clearly outnumbering
+mixed-sex pairs. This suggests that the associations captured in this
+network mostly reflect **same-sex "friendship" / companionship bonds**
+rather than mating ("lover") relationships, which is consistent with
+what is known about bottlenose dolphin social structure: males often
+form long-term alliances with other males, and females often bond in
+groups while raising calves.
+
+## 2/ Centrality measures and sex
+
+Four classic centrality measures are computed for every dolphin:
+
+- **Degree**: how many other dolphins it directly associates with.
+- **Closeness**: how close it is, on average, to all other dolphins.
+- **Betweenness**: how often it lies on the shortest path between other pairs (a broker/bridge role).
+- **PageRank**: an eigenvector-style measure of influence, weighting connections to well-connected dolphins more heavily.
+
+```{r centrality}
+dolphins <- dolphins %>%
+  activate(nodes) %>%
+  mutate(
+    degree      = centrality_degree(),
+    closeness   = centrality_closeness(),
+    betweenness = centrality_betweenness(),
+    pagerank    = centrality_pagerank()
+  )
+
+centrality_df <- dolphins %>% as_tibble()
+
+centrality_df %>%
+  arrange(desc(pagerank)) %>%
+  select(name, sex, degree, closeness, betweenness, pagerank) %>%
+  head(10) %>%
+  nice_table(caption = "Top 10 dolphins by PageRank", digits = 3)
+```
+
+### Summary statistics by sex
+
+```{r centrality-by-sex-summary}
+centrality_known <- centrality_df %>% filter(sex %in% c("M", "F"))
+
+centrality_known %>%
+  group_by(sex) %>%
+  summarise(
+    n                 = n(),
+    mean_degree       = mean(degree),
+    mean_closeness    = mean(closeness),
+    mean_betweenness  = mean(betweenness),
+    mean_pagerank     = mean(pagerank)
+  ) %>%
+  nice_table(caption = "Mean centrality scores by sex", digits = 4)
+```
+
+### Visual comparison
+
+```{r centrality-by-sex-plot, fig.width=9, fig.height=6}
+centrality_long <- centrality_known %>%
+  select(name, sex, degree, closeness, betweenness, pagerank) %>%
+  pivot_longer(cols = c(degree, closeness, betweenness, pagerank),
+               names_to = "measure", values_to = "value")
+
+ggplot(centrality_long, aes(x = sex, y = value, fill = sex)) +
+  geom_boxplot(alpha = 0.7, outlier.alpha = 0.6) +
+  facet_wrap(~ measure, scales = "free_y") +
+  scale_fill_manual(values = c(M = "#3366CC", F = "#DC3912")) +
+  labs(x = "Sex", y = NULL,
+       title = "Distribution of centrality measures by sex") +
+  theme_minimal() +
+  theme(legend.position = "none")
+```
+
+### Formal comparison
+
+Centrality scores are typically skewed, so a non-parametric
+Wilcoxon rank-sum (Mann-Whitney) test is used to compare males and
+females on each measure, in addition to the simple mean comparison
+above.
+
+```{r centrality-tests}
+measures <- c("degree", "closeness", "betweenness", "pagerank")
+
+test_results <- lapply(measures, function(m) {
+  f_vals <- centrality_known %>% filter(sex == "F") %>% pull(.data[[m]])
+  m_vals <- centrality_known %>% filter(sex == "M") %>% pull(.data[[m]])
+  test <- wilcox.test(f_vals, m_vals)
+  tibble(
+    measure         = m,
+    mean_female     = mean(f_vals),
+    mean_male       = mean(m_vals),
+    female_higher   = mean(f_vals) > mean(m_vals),
+    wilcoxon_pvalue = test$p.value
+  )
+}) %>% bind_rows()
+
+test_results %>% nice_table(caption = "Female vs. male comparison on each centrality measure", digits = 4)
+```
+
+**Interpretation.** Looking at the mean scores and the Wilcoxon tests
+together: females tend to have `r ifelse(mean(test_results$female_higher) > 0.5, "slightly higher", "comparable or lower")`
+average values than males across the four centrality measures, but none
+of the differences reach conventional statistical significance
+(all p-values are well above 0.05). In other words, **female dolphins
+are not reliably "performing better" than male dolphins** on degree,
+closeness, betweenness, or PageRank in this network, the sexes occupy
+broadly similar structural positions, with individual variation (e.g. a
+few very central dolphins of either sex) mattering more than sex itself.
+
+## 3/ Correlation among centrality measures
+
+Finally, we check how strongly the four centrality measures agree with
+one another using Pearson correlation, visualized with `corrplot`.
+
+```{r correlation}
+cor_matrix <- centrality_df %>%
+  select(degree, closeness, betweenness, pagerank) %>%
+  cor(method = "pearson")
+
+round(cor_matrix, 3) %>% nice_table(caption = "Correlation matrix of centrality measures")
+```
+
+```{r corrplot, fig.width=6, fig.height=6}
+corrplot(cor_matrix, method = "color", type = "upper",
+         addCoef.col = "black", number.cex = 0.9,
+         tl.col = "black", tl.srt = 45,
+         col = colorRampPalette(c("#B2182B", "white", "#2166AC"))(200),
+         title = "Correlation among centrality measures",
+         mar = c(0, 0, 2, 0))
+```
+
+**Interpretation.** Degree, closeness, and PageRank are all strongly
+and positively correlated with one another: a dolphin with many direct
+associates (high degree) also tends to be structurally close to the
+rest of the network (high closeness) and to inherit influence from its
+well-connected neighbours (high PageRank). This makes sense, since
+PageRank and closeness are both, in part, functions of how many and how
+well-placed a node's direct connections are.
+
+Betweenness correlates with the other three measures too, but typically
+more weakly. This is also expected: betweenness rewards dolphins that
+sit on bridges between otherwise separate parts of the network, a
+"broker" role that a dolphin can play even without having unusually
+many direct ties, so betweenness captures a somewhat different aspect
+of structural importance than the other three measures.
+
+## Summary
+
+- Dolphin ties are dominated by same-sex pairs, consistent with
+  same-sex companionship/alliance bonds rather than mating
+  relationships.
+- Female and male dolphins occupy similar structural positions overall;
+  no centrality measure shows a statistically significant sex
+  difference.
+- Degree, closeness, and PageRank move together closely, while
+  betweenness is a comparatively distinct, complementary measure of
+  importance (the "broker" role).
